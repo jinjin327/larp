@@ -1,7 +1,7 @@
 name: Sync Fork With Upstream
 
 # 本仓库是 larpcity/larp 的 fork。此工作流只在自己的 fork 里执行，
-# 上游仓库不会因为合并这个文件而跑它。
+# 上游不会因为合并这个文件而跑它。
 on:
   schedule:
     # 每 6 小时（UTC 整点）。上游一天能推上百个提交，6 小时的跟随精度够用。
@@ -32,13 +32,13 @@ jobs:
           ref: main
           # 需要完整历史才能把上游的提交合并进来
           fetch-depth: 0
-          # 优先用带 workflow scope 的 PAT；没配就退回 GITHUB_TOKEN。
-          # GITHUB_TOKEN 无法推送 .github/workflows/ 下的改动，上游一旦改了
-          # workflow 文件，同步就会失败，所以强烈建议配置 SYNC_TOKEN。
+          # 可选：配了带 workflow scope 的 PAT 就优先用它，否则用 GITHUB_TOKEN
           token: ${{ secrets.SYNC_TOKEN || github.token }}
 
       - name: Merge upstream main
         id: merge
+        env:
+          HAS_PAT: ${{ secrets.SYNC_TOKEN != '' }}
         run: |
           set -euo pipefail
           git config user.name  'github-actions[bot]'
@@ -63,11 +63,22 @@ jobs:
           behind="$(git rev-list --count "$before..$upstream")"
           echo "main 落后上游 $behind 个提交"
 
-          # 干净镜像时走 fast-forward；若你在 main 上有自己的提交则退回普通 merge，
-          # 用 merge 而不是 rebase，避免重写 fork 历史、避免以后必须 force push。
+          # 干净镜像时 fast-forward；fork 在 main 上有自己的提交时退回普通 merge。
+          # 用 merge 不用 rebase，避免改写 fork 历史、也避免以后必须 force push。
           if ! git merge --no-edit --ff-only upstream/main; then
-            echo "::notice::fast-forward 不可行（main 上有本地提交），改用普通 merge"
+            echo "::notice::fast-forward 不可行（main 上有 fork 自己的提交），改用普通 merge"
             git merge --no-edit upstream/main
+          fi
+
+          # GITHUB_TOKEN 没有 workflows 权限，推送 .github/workflows/ 下的改动会被
+          # GitHub 拒绝（refusing to allow a GitHub App to create or update workflow
+          # ... without `workflows` permission），同步会因此中断。
+          # 没配 SYNC_TOKEN 时保留 fork 现有的 workflow 文件、只同步其余代码，
+          # 保证同步永远能跑通；想要连 workflow 文件一起同步就配 SYNC_TOKEN。
+          if [ "${HAS_PAT}" != "true" ] && ! git diff --quiet "$before" HEAD -- .github/workflows/; then
+            echo "::warning::上游改动了 .github/workflows/，当前用的是 GITHUB_TOKEN（无权更新 workflow 文件），本次保留 fork 现有版本。配置 SYNC_TOKEN 可完整同步。"
+            git checkout "$before" -- .github/workflows/
+            git commit --amend --no-edit
           fi
 
           git push origin HEAD:main
@@ -77,12 +88,12 @@ jobs:
           echo "已同步到 $(git rev-parse --short HEAD)"
 
       - name: Sync upstream tags
-        if: github.event_name == 'workflow_dispatch' && inputs.sync_tags || github.event_name == 'schedule'
+        if: github.event_name == 'schedule' || inputs.sync_tags
         continue-on-error: true
         run: |
           set -euo pipefail
           git fetch --tags --force upstream
-          # 把上游 tag 镜像到 fork；同名 tag 被上游移动过时也能跟上
+          # 把上游 tag 镜像到 fork；上游移动过同名 tag 时也能跟上
           git push --tags --force origin
 
       - name: Summary
@@ -96,5 +107,6 @@ jobs:
             echo "| 仓库 | \`${{ github.repository }}\` |"
             echo "| main 是否更新 | \`${{ steps.merge.outputs.changed || 'unknown' }}\` |"
             echo "| 本次追平提交数 | \`${{ steps.merge.outputs.behind || '0' }}\` |"
+            echo "| 推送凭证 | \`${{ secrets.SYNC_TOKEN && 'SYNC_TOKEN (PAT)' || 'GITHUB_TOKEN' }}\` |"
             echo "| 当前 HEAD | \`$(git rev-parse --short HEAD)\` |"
           } >> "$GITHUB_STEP_SUMMARY"
