@@ -32,13 +32,13 @@ jobs:
           ref: main
           # 需要完整历史才能把上游的提交合并进来
           fetch-depth: 0
-          # 可选：配了带 workflow scope 的 PAT 就优先用它，否则用 GITHUB_TOKEN
+          # 配了带 workflow scope 的 PAT 就优先用它；否则用 GITHUB_TOKEN
           token: ${{ secrets.SYNC_TOKEN || github.token }}
 
       - name: Merge upstream main
         id: merge
         env:
-          HAS_PAT: ${{ secrets.SYNC_TOKEN != '' }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git config user.name  'github-actions[bot]'
@@ -70,18 +70,25 @@ jobs:
             git merge --no-edit upstream/main
           fi
 
-          # GITHUB_TOKEN 没有 workflows 权限，推送 .github/workflows/ 下的改动会被
-          # GitHub 拒绝（refusing to allow a GitHub App to create or update workflow
-          # ... without `workflows` permission），同步会因此中断。
-          # 没配 SYNC_TOKEN 时保留 fork 现有的 workflow 文件、只同步其余代码，
-          # 保证同步永远能跑通；想要连 workflow 文件一起同步就配 SYNC_TOKEN。
-          if [ "${HAS_PAT}" != "true" ] && ! git diff --quiet "$before" HEAD -- .github/workflows/; then
-            echo "::warning::上游改动了 .github/workflows/，当前用的是 GITHUB_TOKEN（无权更新 workflow 文件），本次保留 fork 现有版本。配置 SYNC_TOKEN 可完整同步。"
-            git checkout "$before" -- .github/workflows/
-            git commit --amend --no-edit
-          fi
-
-          git push origin HEAD:main
+          # 推送。两种已知会被拒的情况，都降级处理，保证同步不中断：
+          #   1. GITHUB_TOKEN 没有 workflows 权限，带 .github/workflows/ 改动会被拒
+          #   2. SYNC_TOKEN（PAT）过期或被撤销，会认证失败
+          # 降级后改用 GITHUB_TOKEN，并保留 fork 现有的 workflow 文件。
+          push_or_degrade() {
+            if git push origin HEAD:main 2>"$RUNNER_TEMP/push.err"; then
+              return 0
+            fi
+            cat "$RUNNER_TEMP/push.err"
+            echo "::warning::推送被拒（GITHUB_TOKEN 无权改 workflow 文件，或 SYNC_TOKEN 已失效）。降级为 GITHUB_TOKEN，并保留 fork 现有的 .github/workflows/。"
+            git remote set-url origin \
+              "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            if ! git diff --quiet "$before" HEAD -- .github/workflows/; then
+              git checkout "$before" -- .github/workflows/
+              git commit --amend --no-edit
+            fi
+            git push origin HEAD:main
+          }
+          push_or_degrade
 
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "behind=$behind" >> "$GITHUB_OUTPUT"
@@ -93,7 +100,8 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --tags --force upstream
-          # 把上游 tag 镜像到 fork；上游移动过同名 tag 时也能跟上
+          # 把上游 tag 镜像到 fork。旧 tag 指向的历史提交里含 .github/workflows/，
+          # 所以这一步同样需要 SYNC_TOKEN；没有就地跳过，不影响 main 同步。
           git push --tags --force origin
 
       - name: Summary
